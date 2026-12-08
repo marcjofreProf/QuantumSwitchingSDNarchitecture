@@ -121,92 +121,78 @@ If the centralized server lacks the RAM/CPU to run a full Kubernetes cluster and
 To recover the different elements after and abrupt stop and re-start:
 
 ```bash
-#!/bin/bash
-
-# Prompt for sudo password immediately
+NS=micro-onos; STS=onos-umbrella-consensus
+DEPS="onos-topo onos-config onos-umbrella-device-provisioner"
 sudo -v
-
-# Keep the sudo timestamp alive in the background until the script exits
 while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 
-# 1. Scale down to 0
-kubectl scale deployment -n micro-onos onos-config onos-topo onos-umbrella-device-provisioner --replicas=0
-kubectl -n micro-onos scale statefulset onos-umbrella-consensus --replicas=0
+# 1. Scale down to 0 (only wait for the pods we stopped)
+kubectl scale deployment -n $NS $DEPS --replicas=0
+kubectl scale statefulset -n $NS $STS --replicas=0
+while kubectl get pods -n $NS --no-headers | grep -qE "^($STS|${DEPS// /|})-"; do sleep 2; done
 
-# Wait until every µONOS pod is really gone before touching PVCs.
-for i in $(seq 1 90); do
-    remaining=$(kubectl get pods -n micro-onos --no-headers 2>/dev/null | wc -l)
-    [ "$remaining" -eq 0 ] && break
-    sleep 2
+# 2. NEW: delete the Raft bookkeeping objects (they keep old leaders/terms/snapshots
+#    and are NOT removed by deleting the PVCs). The raft-controller recreates them.
+for kind in raftreplicas.raft.atomix.io raftpartitions.raft.atomix.io; do
+  for obj in $(kubectl get $kind -n $NS -o name); do
+    kubectl patch -n $NS $obj -p '{"metadata":{"finalizers":null}}' --type=merge >/dev/null 2>&1 || true
+  done
+  kubectl delete $kind -n $NS --all --timeout=120s
 done
 
-# 2. Patch PVC finalizers and delete PVCs gracefully
-for pvc in $(kubectl get pvc -n micro-onos --no-headers -o custom-columns=":metadata.name" | grep consensus); do
-  kubectl patch pvc $pvc -n micro-onos -p '{"metadata":{"finalizers":null}}' --type=merge 2>/dev/null || true
-  kubectl delete pvc $pvc -n micro-onos --timeout=120s 2>/dev/null || true
+# 3. Delete PVCs, PVs and the exact directories behind them
+for pvc in $(kubectl get pvc -n $NS -o name | grep consensus); do
+  pv=$(kubectl get -n $NS $pvc -o jsonpath='{.spec.volumeName}')
+  dir=$(kubectl get pv $pv -o jsonpath='{.spec.hostPath.path}{.spec.local.path}')
+  kubectl patch -n $NS $pvc -p '{"metadata":{"finalizers":null}}' --type=merge 2>/dev/null || true
+  kubectl delete -n $NS $pvc --timeout=120s 2>/dev/null || true
+  kubectl delete pv $pv --ignore-not-found --timeout=120s 2>/dev/null || true
+  [ -n "$dir" ] && sudo rm -rf --one-file-system "$dir"
+done
+
+# 4. Restart the Atomix controllers so nothing is cached
+ATOMIX=$(kubectl get deploy -n kube-system -o name | grep -i atomix)
+kubectl rollout restart -n kube-system $ATOMIX
+for d in $ATOMIX; do kubectl rollout status -n kube-system $d --timeout=180s; done
+
+# 5. Consensus back to 3, then wait until every partition is recreated and Ready
+kubectl scale statefulset -n $NS $STS --replicas=3
+for i in 0 1 2; do
+  until kubectl get pod -n $NS $STS-$i >/dev/null 2>&1; do sleep 2; done
+  kubectl wait -n $NS --for=condition=Ready pod/$STS-$i --timeout=600s
+done
+for i in $(seq 1 120); do
+  total=$(kubectl get raftpartitions -n $NS --no-headers 2>/dev/null | wc -l)
+  ready=$(kubectl get raftpartitions -n $NS --no-headers 2>/dev/null | grep -c ' Ready$')
+  echo "Raft partitions Ready: $ready/$total"
+  [ "$total" -ge 16 ] && [ "$ready" -eq "$total" ] && break
   sleep 5
 done
-
-# 2b. FIX: delete the PVs and the local-path directories that backed them.
-#     Without this, a new PVC binds to the same hostPath and inherits the
-#     old Raft term (that is why consensus-0 came back at term 191).
-for pv in $(kubectl get pv --no-headers -o custom-columns=":metadata.name" | grep -i consensus); do
-  kubectl patch pv $pv -p '{"spec":{"claimRef":null}}' --type=merge 2>/dev/null || true
-  kubectl delete pv $pv --timeout=120s 2>/dev/null || true
-  sleep 5
-done
-sudo find /var/lib/rancher/k3s/storage/ -maxdepth 1 -type d -name '*consensus*' -exec sudo rm -rf {} + 2>/dev/null || true
-
-# Delete any remaining stuck pods gracefully (no force, serialised)
-for pod in $(kubectl get pods -n micro-onos --no-headers -o custom-columns=":metadata.name" | grep -E "consensus|onos-config|onos-topo|device-provisioner"); do
-  kubectl patch pod $pod -n micro-onos -p '{"metadata":{"finalizers":null}}' --type=merge 2>/dev/null || true
-  echo "Deleting $pod..."
-  kubectl delete pod $pod -n micro-onos --timeout=120s 2>/dev/null || true
-  sleep 10
-done
-
-# 3. K3s restart skipped
-
-# 4. Scale consensus back to 3 replicas, one at a time, so Raft can elect a leader.
-#    A single replica will not self-elect under the µONOS chart, which is why
-#    onos-config (5/6) and onos-topo (1/2) stay stuck.
-kubectl -n micro-onos scale statefulset onos-umbrella-consensus --replicas=1
-kubectl -n micro-onos wait --for=condition=Ready pod/onos-umbrella-consensus-0 --timeout=600s
-sleep 60
-
-kubectl -n micro-onos scale statefulset onos-umbrella-consensus --replicas=2
-kubectl -n micro-onos wait --for=condition=Ready pod/onos-umbrella-consensus-1 --timeout=600s
-sleep 60
-
-kubectl -n micro-onos scale statefulset onos-umbrella-consensus --replicas=3
-kubectl -n micro-onos wait --for=condition=Ready pod/onos-umbrella-consensus-2 --timeout=600s
-sleep 60
-
-# 4b. Serialised restart
-kubectl delete pod -n micro-onos onos-umbrella-consensus-0
-kubectl wait --for=condition=Ready pod/onos-umbrella-consensus-0 -n micro-onos --timeout=300s
-kubectl delete pod -n micro-onos onos-umbrella-consensus-1
-kubectl wait --for=condition=Ready pod/onos-umbrella-consensus-1 -n micro-onos --timeout=300s
-kubectl delete pod -n micro-onos onos-umbrella-consensus-2
-kubectl wait --for=condition=Ready pod/onos-umbrella-consensus-2 -n micro-onos --timeout=300s
-
-# 5. Scale dependents back up now that a leader exists
+# 5b. Rebuild the DataStores so they list the NEW partition IDs
+#     (they are owned by the RaftStores and are not updated on their own)
+kubectl delete datastore -n $NS --all --timeout=60s
+until [ "$(kubectl get datastore -n $NS --no-headers 2>/dev/null | wc -l)" -ge 3 ]; do sleep 3; done
+kubectl get datastore -n $NS onos-topo-consensus -o jsonpath='{range .spec.config.partitions[*]}{.partitionId} {end}{"\n"}'
 sleep 30
-kubectl scale deployment -n micro-onos onos-topo --replicas=1
-kubectl scale deployment -n micro-onos onos-config --replicas=1
-kubectl scale deployment -n micro-onos onos-umbrella-device-provisioner --replicas=1
 
-for dep in onos-topo onos-config onos-umbrella-device-provisioner; do
-    kubectl rollout status deployment/$dep -n micro-onos --timeout=480s || \
-        echo "WARN: $dep did not become Ready in 480s"
+# 6. Scale dependents back up
+kubectl scale deployment -n $NS onos-topo --replicas=1
+kubectl scale deployment -n $NS onos-config --replicas=1
+kubectl scale deployment -n $NS onos-umbrella-device-provisioner --replicas=1
+for dep in $DEPS; do
+  kubectl rollout status deployment/$dep -n $NS --timeout=480s || echo "WARN: $dep did not become Ready in 480s"
 done
 
-# 6. Watch
-kubectl get pods -n micro-onos -w
-```
-Then, re-register the devices in the micro-onos:
-```bash
-./inventory/register-devices.sh
+# 7. Re-register devices only if onos-config is up; otherwise show why not
+if kubectl rollout status deployment/onos-config -n $NS --timeout=5s >/dev/null 2>&1; then
+  kubectl rollout restart deploy -n $NS onos-umbrella-topo-discovery onos-cli restconf-gateway sdn-adapter
+  ./inventory/register-devices.sh
+else
+  kubectl get pods -n $NS -o json | jq -r '.items[] | .metadata.name as $p
+    | .status.containerStatuses[] | select(.ready==false)
+    | "\($p)  \(.name)  restarts=\(.restartCount)  last=\(.lastState.terminated.reason // "-")"'
+fi
+kubectl get pods -n $NS -w
 ```
 
 ## Hardware Debugging Tools
