@@ -22,3 +22,33 @@ message StatusResponse {
   bool is_connected = 1;
   string switch_type = 2;
 }
+
+
+// All times are in ns since 1970 (UTC), from the clock of the sender of the field.
+message PatternSlot {
+  uint32 configuration = 1; // Configuration of the optical switch
+  uint64 holding_ns = 2;    // Holding time, without the switching time
+}
+
+message RatePatternRequest {
+  repeated PatternSlot slots = 1; // Empty = stop the pattern
+  int64 start_time_ns = 2;        // 0 = at the start of the next pattern period
+  int64 sent_time_ns = 3;
+}
+
+message RatePatternResponse {
+  bool success = 1;
+  string message = 2;
+  int64 received_time_ns = 3; // Reception of the request in the node
+  int64 start_time_ns = 4;    // Scheduled start of the pattern
+  int64 replied_time_ns = 5;  // Pattern stored, response sent
+}
+
+message RatePatternStatus {
+  bool running = 1;
+  int64 start_time_ns = 2;
+  uint64 changes = 3;         // Changes of configuration since the start
+  int64 mean_delay_ns = 4;    // Delay of the changes from the scheduled time
+  int64 max_delay_ns = 5;
+  uint64 missed = 6;          // Times that a complete slot was lost
+}
