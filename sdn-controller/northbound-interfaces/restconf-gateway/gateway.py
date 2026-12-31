@@ -481,4 +481,6 @@ def delete_cross_connect():
 
 
 if __name__ == "__main__":
+    import rate_pattern_api
+    gnmi_server = rate_pattern_api.init(app, globals())
     app.run(host="0.0.0.0", port=8181)
