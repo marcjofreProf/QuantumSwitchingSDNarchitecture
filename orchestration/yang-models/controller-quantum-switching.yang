@@ -7,6 +7,10 @@ module controller-quantum-switching {
     contact "SDN Architecture Team <sdn@example.com>";
     description "Quantum Switching Model";
 
+    revision 2026-12-31 {
+        description "Add rate-pattern.";
+    }
+
     revision 2026-08-29 {
         description "Initial revision.";
         reference "RFC 8407 Compliance";
@@ -25,6 +29,11 @@ module controller-quantum-switching {
             }
             default enabled;
             description "Switching operational state.";
+        }
+        leaf rate-pattern {
+            type string;
+            description "Rate pattern, as configuration:holding_us,...@start_time_ns
+                (UTC, ns since 1970). The value none stops the pattern.";
         }
     }
 }
