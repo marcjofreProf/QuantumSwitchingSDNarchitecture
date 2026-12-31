@@ -5,6 +5,8 @@ package quantum.gnoi.switching.v1;
 service QuantumGnoiSwitchingService {
   rpc SetCrossConnect (CrossConnectRequest) returns (CrossConnectResponse);
   rpc GetCrossConnectStatus (StatusRequest) returns (StatusResponse);
+  rpc SetRatePattern (RatePatternRequest) returns (RatePatternResponse);
+  rpc GetRatePatternStatus (StatusRequest) returns (RatePatternStatus);  
 }
 
 message CrossConnectRequest {
