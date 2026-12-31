@@ -222,6 +222,12 @@ CURRENT_SIDECARS=$(kubectl get deploy onos-config -n "${NAMESPACE}" \
 
 if echo "${CURRENT_SIDECARS}" | grep -qw "controller-quantum-switching"; then
     echo "[*] onos-config already has the controller-quantum-switching sidecar."
+    echo "[*] Restarting onos-config so that it uses the plugin just built..."
+    kubectl rollout restart deployment/onos-config -n "${NAMESPACE}"
+    kubectl rollout status deployment/onos-config -n "${NAMESPACE}" --timeout=300s || {
+        echo "[!] WARNING: onos-config rollout did not complete in time."
+    }
+    sleep 15
 else
     echo "[*] Applying onos-config overrides (LoadBalancer + model plugins)..."
 
