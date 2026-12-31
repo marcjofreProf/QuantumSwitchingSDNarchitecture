@@ -22,7 +22,7 @@ spec:
     spec:
       containers:
         - name: sdn-adapter
-          image: sdn-adapter:2.0.2
+          image: sdn-adapter:2.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
