@@ -1430,7 +1430,7 @@ ensure_controller_endpoints_reachable() {
     # kube-proxy needs a moment to install the DNAT rules after the patch,
     # so probe with a bounded retry rather than a single shot.
     local deadline=$(( $(date +%s) + 30 ))
-    for svc_port in "onos-config:5150" "restconf-gateway:8181"; do
+    for svc_port in "onos-config:5150" "restconf-gateway:8181" "restconf-gateway:9339"; do
         local name="${svc_port%%:*}"
         local port="${svc_port##*:}"
         local ok=false
