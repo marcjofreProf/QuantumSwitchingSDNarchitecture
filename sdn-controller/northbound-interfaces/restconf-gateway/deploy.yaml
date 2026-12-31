@@ -22,11 +22,14 @@ spec:
     spec:
       containers:
         - name: restconf-gateway
-          image: quantum-restconf-gateway:1.3.4
+          image: quantum-restconf-gateway:1.4.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: restconf
               containerPort: 8181
+              protocol: TCP
+            - name: gnmi
+              containerPort: 9339
               protocol: TCP
           env:
             # gNMI northbound (existing path)
@@ -119,4 +122,8 @@ spec:
     - name: restconf
       port: 8181
       targetPort: restconf
+      protocol: TCP
+    - name: gnmi
+      port: 9339
+      targetPort: gnmi
       protocol: TCP
