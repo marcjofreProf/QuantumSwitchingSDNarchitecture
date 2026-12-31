@@ -377,6 +377,64 @@ def gnoi_get_crossconnect_status(host: str, port: int) -> dict[str, Any]:
     return {"is_connected": resp.is_connected, "switch_type": resp.switch_type}
 
 # ---------------------------------------------------------------------------
+# Rate patterns. slots = [[configuration, holding_ns], ...], empty = stop.
+# Both functions return the message and the times reported by the node.
+# ---------------------------------------------------------------------------
+
+def gnoi_set_rate_pattern(host, port, slots, start_ns, sent_ns):
+    target = f"{host}:{port}"
+    log.info("gNOI SetRatePattern target=%s slots=%d", target, len(slots))
+    req = gnoi_pb2.RatePatternRequest(start_time_ns=start_ns, sent_time_ns=sent_ns)
+    for configuration, holding_ns in slots:
+        req.slots.add(configuration=configuration, holding_ns=holding_ns)
+    try:
+        r = _gnoi_acquire(target).SetRatePattern(req, timeout=GNOI_TMO)
+    except grpc.RpcError as e:
+        if e.code() != grpc.StatusCode.UNAVAILABLE:
+            raise RuntimeError(f"gRPC SetRatePattern failed: {e.code().name}: {e.details()}")
+        _gnoi_drop(target)
+        r = _gnoi_acquire(target).SetRatePattern(req, timeout=GNOI_TMO)
+    return {"ok": r.success, "message": r.message,
+            "received_time_ns": r.received_time_ns,
+            "start_time_ns": r.start_time_ns,
+            "replied_time_ns": r.replied_time_ns}
+
+
+def netconf_set_rate_pattern(host, port, user, password, slots, start_ns, sent_ns):
+    from lxml import etree
+    log.info("NETCONF set-rate-pattern host=%s slots=%d", host, len(slots))
+    slots_xml = "".join(
+        f"<slot><configuration>{int(c)}</configuration><holding-ns>{int(h)}</holding-ns></slot>"
+        for c, h in slots)
+    rpc_ele = to_ele(
+        f'<set-rate-pattern xmlns="{NETCONF_SWITCH_NS}">'
+        f"<start-time-ns>{start_ns}</start-time-ns>"
+        f"<sent-time-ns>{sent_ns}</sent-time-ns>{slots_xml}</set-rate-pattern>")
+    key = _netconf_key(host, port, user, password)
+
+    def _do():
+        mgr, lock = _netconf_acquire(key)
+        with lock:
+            return str(mgr.dispatch(rpc_ele))
+
+    try:
+        reply = _do()
+    except Exception as e:
+        log.warning("NETCONF RPC failed on pooled session (%s); reconnecting once", e)
+        _netconf_drop(key)
+        reply = _do()
+    root = etree.fromstring(reply.encode())
+
+    def text(name):
+        found = root.xpath(f'//*[local-name()="{name}"]/text()')
+        return found[0] if found else ""
+
+    return {"ok": text("success") == "true", "message": text("message"),
+            "received_time_ns": int(text("received-time-ns") or 0),
+            "start_time_ns": int(text("start-time-ns") or 0),
+            "replied_time_ns": int(text("replied-time-ns") or 0)}
+
+# ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
 
@@ -413,6 +471,8 @@ class Handler(BaseHTTPRequestHandler):
                     "/netconf/status",
                     "/gnoi/crossconnect",
                     "/gnoi/status",
+                    "/netconf/rate-pattern",
+                    "/gnoi/rate-pattern",
                 ],
                 "pool": {
                     "enabled":          POOL_ENABLED,
@@ -442,6 +502,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_gnoi_crossconnect(body)
             if self.path == "/gnoi/status":
                 return self._handle_gnoi_status(body)
+            if self.path in ("/gnoi/rate-pattern", "/netconf/rate-pattern"):
+                return self._handle_rate_pattern(body)
             return self._json(404, {"error": "not found"})
         except KeyError as e:
             return self._json(400, {"error": f"missing field: {e}"})
@@ -494,6 +556,18 @@ class Handler(BaseHTTPRequestHandler):
             port=int(body.get("port", 50051)),
         )
         return self._json(200, {"ok": True, "reply": out})
+
+    def _handle_rate_pattern(self, body):
+        pattern = (body["slots"], int(body.get("start_time_ns", 0)),
+                   int(body.get("sent_time_ns", 0)))
+        if self.path == "/gnoi/rate-pattern":
+            out = gnoi_set_rate_pattern(
+                body["host"], int(body.get("port", 50051)), *pattern)
+        else:
+            out = netconf_set_rate_pattern(
+                body["host"], int(body.get("port", 8300)), body.get("user", "sdn"),
+                body.get("password", "quantum"), *pattern)
+        return self._json(200, out)
 
 def main() -> None:
     server = ThreadingHTTPServer((BIND, PORT), Handler)
