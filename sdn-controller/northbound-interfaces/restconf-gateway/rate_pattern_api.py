@@ -113,6 +113,19 @@ def init(app, gw):
                     version="2026-12-31")],
                 supported_encodings=[gnmi_pb2.Encoding.JSON_IETF], gNMI_version="0.9.0")
 
+        def Get(self, req, context):
+            """State of the switch, read in the node."""
+            if len(req.path) != 1 or not req.path[0].elem or req.path[0].elem[-1].name != "state":
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "only /switching/state can be read")
+            ok, value = gw["_dispatch_southbound_get"](
+                (req.prefix.origin or "gNMI").upper(), {"target-node": req.prefix.target})
+            if not ok:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(value))
+            state = "enabled" if str(value).lower() in ("enabled", "true") else "disabled"
+            return gnmi_pb2.GetResponse(notification=[gnmi_pb2.Notification(
+                prefix=req.prefix, timestamp=time.time_ns(), update=[gnmi_pb2.Update(
+                    path=req.path[0], val=gnmi_pb2.TypedValue(string_val=state))])])
+
         def Set(self, req, context):
             if len(req.update) != 1 or not req.update[0].path.elem:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "exactly one update expected")
