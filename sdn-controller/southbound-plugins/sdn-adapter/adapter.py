@@ -26,6 +26,11 @@ from ncclient.xml_ import to_ele
 
 import grpc
 from ncclient import manager as nc_manager
+from ncclient.transport import session as nc_session
+
+# ncclient looks for messages to send every 100 ms by default, which would
+# add a random wait of up to 100 ms to each request.
+nc_session.TICK = 0.005
 
 # Compiled gNOI stubs live alongside this file
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
