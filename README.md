@@ -358,6 +358,21 @@ The set of writable paths depends on which model plugin is loaded:
 
 For more information on building a custom model plugin, see `sdn-controller/northbound-interfaces/model-plugin`.
 
+## Rate patterns
+
+A rate pattern is the list of configurations of the optical switch with their holding times, and the time at which the pattern starts. The controller accepts it by RESTCONF (port 8181, resource `rate-pattern-service`) or gNMI, and sends it to the node by gNMI, gNOI or NETCONF.
+
+| Northbound | Southbound | Path in the controller |
+|---|---|---|
+| RESTCONF | gNOI, NETCONF | gateway:8181, sdn-adapter |
+| RESTCONF | gNMI | gateway:8181, onos-config |
+| gNMI | gNOI, NETCONF | gateway:9339, sdn-adapter |
+| gNMI | gNMI | onos-config:5150 |
+
+In gNMI, the leaf is `/switching/rate-pattern`, with the text `configuration:holding_us,...@start_time_ns`, and `none` stops the pattern. On port 9339, `prefix.origin` selects the southbound protocol (`gnoi` or `netconf`). This port must be open between the terminal and the controller, and it does not use TLS.
+
+The answers include the reception and reply times of the controller and the node, except with southbound gNMI, because `onos-config` answers before the node applies the change.
+
 ## Extensions 101 and 102
 
 `onos-config` reads `onos-topo` **once at startup** and does not automatically pick up entities added later. When a target is added to
