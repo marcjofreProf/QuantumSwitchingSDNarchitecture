@@ -9,6 +9,7 @@ module controller-quantum-switching {
 
     revision 2026-12-31 {
         description "Add rate-pattern.";
+        reference "RFC 8407 Compliance";
     }
 
     revision 2026-08-29 {
