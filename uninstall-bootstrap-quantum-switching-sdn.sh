@@ -384,7 +384,7 @@ find "$base_dir/proto" -type f \
 
 # Remove only the *downloaded* proto sources. Do NOT delete tracked
 # source files like proto/quantum_gnoi_switching.proto or
-# inventory/gnmi_set_with_ext.py — those live in git and must survive.
+# inventory/gnmi_set.py — those live in git and must survive.
 rm -f  "$base_dir/proto/gnmi.proto"    2>/dev/null || true
 rm -f  "$base_dir/proto/gnmi_ext.proto" 2>/dev/null || true
 rm -rf "$base_dir/proto/github.com"    2>/dev/null || true

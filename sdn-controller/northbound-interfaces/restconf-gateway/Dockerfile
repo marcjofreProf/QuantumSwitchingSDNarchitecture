@@ -24,6 +24,6 @@ RUN mkdir -p /tmp/proto && \
     rm -rf /tmp/proto && \
     python -c "import sys; sys.path.insert(0,'/app'); import gnmi_pb2, gnmi_pb2_grpc; print('gNMI stubs OK')"
 
-COPY gateway.py rate_pattern_api.py ./
-EXPOSE 8181 9339
+COPY gateway.py ./
+EXPOSE 8181
 CMD ["python", "gateway.py"]

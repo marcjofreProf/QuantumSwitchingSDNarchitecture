@@ -1,583 +1,309 @@
 #!/usr/bin/env python3
 """
-sdn-adapter — southbound protocol translator for the Quantum-SDN stack.
+sdn-adapter: southbound plugin of onos-config for gNOI and NETCONF devices.
 
-Speaks the BeagleBone's own dialects:
-  - NETCONF: custom <set-netconf-switch> RPC over SSH on :8300
-             (credentials sdn/quantum)
-  - gNOI:    quantum.gnoi.switching.v1.QuantumGnoiSwitchingService
-             SetCrossConnect(bool state) over gRPC on :50051
+onos-config speaks only gNMI to its targets. This plugin gives one gNMI server
+to each target whose device uses gNOI or NETCONF. In onos-topo the target is an
+ordinary entity whose address is the port of the plugin. Therefore, the three
+protocols share the model plugin, the store, the transactions and the
+confirmation of onos-config.
 
-gNOI stubs are compiled from proto/quantum_gnoi_switching.proto at image
-build time and imported directly — no grpcurl, no server reflection.
+    TARGETS = name=protocol,device_host:device_port,gnmi_port;...
+
+Both protocols are treated in the same way:
+  - The session with the device is opened at the start and kept open.
+  - An idle session is checked every KEEPALIVE_INTERVAL seconds.
+  - The gNMI server of a target listens only while its session is alive. Then,
+    onos-config sees the state of the device, and it sends the stored
+    configuration again after a reconnection, as with a gNMI device.
+  - A request has the timeout DEVICE_TIMEOUT, and it is never repeated here,
+    because onos-config repeats the requests that fail as UNAVAILABLE.
 """
-
-from __future__ import annotations
-
 import json
 import logging
 import os
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
-from ncclient.xml_ import to_ele
+from concurrent import futures
 
 import grpc
+from lxml import etree
 from ncclient import manager as nc_manager
 from ncclient.transport import session as nc_session
+from ncclient.xml_ import to_ele
 
 # ncclient looks for messages to send every 100 ms by default, which would
 # add a random wait of up to 100 ms to each request.
 nc_session.TICK = 0.005
 
-# Compiled gNOI stubs live alongside this file
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gnmi_pb2
+import gnmi_pb2_grpc
 import quantum_gnoi_switching_pb2 as gnoi_pb2
 import quantum_gnoi_switching_pb2_grpc as gnoi_grpc
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
+TARGETS = os.environ.get("TARGETS", "")
+KEEPALIVE_INTERVAL = float(os.environ.get("KEEPALIVE_INTERVAL", "10"))
+RECONNECT_INTERVAL = float(os.environ.get("RECONNECT_INTERVAL", "2"))
+DEVICE_TIMEOUT = float(os.environ.get("DEVICE_TIMEOUT", "5"))
+NETCONF_USER = os.environ.get("NETCONF_USER", "sdn")
+NETCONF_PASS = os.environ.get("NETCONF_PASS", "quantum")
+NETCONF_NS = "urn:quantum:sdn:netconf-switch"
+MODEL_VERSION = "2027-01-01"
+STATUS_LEAVES = ("running", "start-time-ns", "changes", "mean-delay-ns", "max-delay-ns",
+                 "missed", "received-time-ns", "replied-time-ns")
 
-PORT        = int(os.environ.get("ADAPTER_PORT", "8080"))
-BIND        = os.environ.get("ADAPTER_BIND", "0.0.0.0")
-NETCONF_TMO = int(os.environ.get("NETCONF_TIMEOUT", "10"))
-GNOI_TMO    = int(os.environ.get("GNOI_TIMEOUT", "10"))
-
-NETCONF_SWITCH_NS = "urn:quantum:sdn:netconf-switch"
-
-# ---------------------------------------------------------------------------
-# Connection pooling + keepalive configuration
-#
-# In routed deployments (controller and node on different subnets, with
-# stateful firewalls or NAT in between) a pooled connection can be silently
-# dropped by the middlebox while the client's kernel still shows it as
-# ESTABLISHED. The next RPC then fails on a socket the OS thinks is alive.
-#
-# Both SSH and HTTP/2 have native keepalive mechanisms that solve this:
-# they send small periodic probes that keep the flow alive in any stateful
-# device and detect a dead peer within seconds. We enable them on every
-# pooled connection.
-# ---------------------------------------------------------------------------
-POOL_ENABLED     = os.environ.get("POOL_ENABLED", "true").lower() == "true"
-
-# Seconds between keepalive probes. 30 s is short enough to survive the
-# most aggressive enterprise firewall idle-timeout (typically 5-15 min)
-# and long enough not to be chatter.
-KEEPALIVE_INTERVAL = int(os.environ.get("KEEPALIVE_INTERVAL", "30"))
-
-# How long a pooled connection is allowed to sit idle before it is
-# reaped on the next acquire. 60 s is well below any plausible firewall
-# timeout while still covering the burst cadence of the benchmark.
-CONN_IDLE_TTL    = int(os.environ.get("CONN_IDLE_TTL", "60"))
-
-# Upper bound on pooled entries per protocol. Entries beyond this are
-# evicted oldest-first.
-CONN_MAX_POOL    = int(os.environ.get("CONN_MAX_POOL", "16"))
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("ncclient").setLevel(logging.WARNING)  # Logs every message otherwise
 log = logging.getLogger("sdn-adapter")
 
 
-# ---------------------------------------------------------------------------
-# NETCONF — pooled SSH sessions with SSH keepalives
-# ---------------------------------------------------------------------------
-
-# key = (host, port, user, password) → {"mgr": Manager, "lock": RLock, "last": monotonic}
-_netconf_pool: dict[tuple, dict] = {}
-_netconf_pool_lock = threading.Lock()
+class Rejected(Exception):
+    """The device answered, but it did not accept the request."""
 
 
-def _netconf_key(host, port, user, password):
-    return (host, port, user, password)
+def parse_pattern(text):
+    """"configuration:holding_us,...@start_time_ns" or none -> slots, start time."""
+    if text == "none":
+        return [], 0
+    body, _, start = text.partition("@")
+    slots = []
+    for slot in body.split(","):
+        configuration, holding_us = slot.split(":")
+        slots.append((int(configuration), round(float(holding_us) * 1000)))
+    return slots, int(start or 0)
 
-
-def _netconf_open(key):
-    host, port, user, password = key
-    log.info("NETCONF pool: opening session to %s:%d as %s", host, port, user)
-    mgr = nc_manager.connect(
-        host=host, port=port,
-        username=user, password=password,
-        hostkey_verify=False,
-        allow_agent=False,
-        look_for_keys=False,
-        device_params={"name": "default"},
-        timeout=NETCONF_TMO,
-    )
-    # Enable SSH-level keepalives on the underlying paramiko transport.
-    # Sends SSH_MSG_IGNORE (or an SSH global request) every N seconds,
-    # which:
-    #   (a) keeps NAT and stateful-firewall flow entries alive across
-    #       routed networks where idle TCP sessions are silently dropped;
-    #   (b) makes the transport detect a genuinely dead peer within
-    #       ~3 × KEEPALIVE_INTERVAL seconds instead of the kernel default
-    #       of ~2 hours.
-    # ncclient wraps paramiko, and the transport is reachable through a
-    # private attribute whose name varies between ncclient versions, so
-    # probe both spellings.
-    try:
-        transport = getattr(mgr, "_transport", None)
-        if transport is None and hasattr(mgr, "_session"):
-            transport = getattr(mgr._session, "_transport", None)
-        if transport is not None:
-            transport.set_keepalive(KEEPALIVE_INTERVAL)
-            log.info("NETCONF pool: SSH keepalive enabled (%ds) for %s:%d",
-                     KEEPALIVE_INTERVAL, host, port)
-        else:
-            log.warning("NETCONF pool: could not locate transport; "
-                        "keepalive not enabled for %s:%d", host, port)
-    except Exception as e:
-        log.warning("NETCONF pool: keepalive enable failed for %s:%d: %s",
-                    host, port, e)
-    return mgr
-
-
-def _netconf_close(mgr):
-    try:
-        mgr.close_session()
-    except Exception:
-        pass
-    try:
-        if hasattr(mgr, "close"):
-            mgr.close()
-    except Exception:
-        pass
-
-
-def _netconf_reap_locked(now):
-    """Must be called with _netconf_pool_lock held."""
-    stale = [k for k, e in _netconf_pool.items()
-             if now - e["last"] > CONN_IDLE_TTL]
-    for k in stale:
-        e = _netconf_pool.pop(k)
-        log.info("NETCONF pool: reaping idle session %s:%d", k[0], k[1])
-        _netconf_close(e["mgr"])
-    while len(_netconf_pool) > CONN_MAX_POOL:
-        k = next(iter(_netconf_pool))
-        e = _netconf_pool.pop(k)
-        log.info("NETCONF pool: evicting session %s:%d (pool full)", k[0], k[1])
-        _netconf_close(e["mgr"])
-
-
-def _netconf_acquire(key):
-    """Return (Manager, RLock). Opens a fresh session if pooling is off,
-    if the key is unknown, or if a pooled session has died."""
-    if not POOL_ENABLED:
-        return _netconf_open(key), threading.RLock()
-    with _netconf_pool_lock:
-        _netconf_reap_locked(time.monotonic())
-        entry = _netconf_pool.get(key)
-        if entry is not None:
-            # With SSH keepalives running, `.connected` is a genuine
-            # liveness signal: it flips to False within ~3×KA when the
-            # peer goes away. Checking it here means we never fire a
-            # doomed RPC on a socket the kernel thinks is alive.
-            if getattr(entry["mgr"], "connected", True):
-                entry["last"] = time.monotonic()
-                return entry["mgr"], entry["lock"]
-            log.warning("NETCONF pool: dead session detected for %s:%d; "
-                        "reconnecting", key[0], key[1])
-            _netconf_pool.pop(key)
-            _netconf_close(entry["mgr"])
-        mgr = _netconf_open(key)
-        entry = {"mgr": mgr, "lock": threading.RLock(), "last": time.monotonic()}
-        _netconf_pool[key] = entry
-        log.info("NETCONF pool: size=%d", len(_netconf_pool))
-        return mgr, entry["lock"]
-
-
-def _netconf_drop(key):
-    with _netconf_pool_lock:
-        entry = _netconf_pool.pop(key, None)
-    if entry:
-        log.warning("NETCONF pool: dropping session %s:%d", key[0], key[1])
-        _netconf_close(entry["mgr"])
-
-
-def netconf_set_switch(host: str, port: int, user: str, password: str, state: bool) -> str:
-    state_str = "true" if state else "false"
-    rpc_xml = (
-        '<rpc message-id="1" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">'
-        f'<set-netconf-switch xmlns="{NETCONF_SWITCH_NS}">'
-        f'<state>{state_str}</state>'
-        f'</set-netconf-switch>'
-        '</rpc>'
-    )
-    rpc_ele = to_ele(rpc_xml)
-    key = _netconf_key(host, port, user, password)
-
-    log.info("NETCONF set-netconf-switch host=%s port=%d state=%s",
-             host, port, state_str)
-
-    def _do():
-        mgr, lock = _netconf_acquire(key)
-        # ncclient Managers are not documented thread-safe; serialize.
-        with lock:
-            return str(mgr.dispatch(rpc_ele))
-
-    try:
-        return _do()
-    except Exception as e:
-        # A pooled session can still die mid-RPC even with keepalives
-        # (firewall drops between probes, node restarts, etc.). Drop
-        # and retry once against a fresh connection so a dead socket
-        # never surfaces to the caller.
-        log.warning("NETCONF RPC failed on pooled session (%s); "
-                    "reconnecting once", e)
-        _netconf_drop(key)
-        return _do()
-
-def netconf_get_switch(host: str, port: int, user: str, password: str) -> str | None:
-    """Read <switch-state> from the device via a NETCONF subtree <get>."""
-    from lxml import etree
-    key = _netconf_key(host, port, user, password)
-
-    def _do():
-        mgr, lock = _netconf_acquire(key)
-        with lock:
-            reply = mgr.get(filter=("subtree",
-                f'<netconf-switch xmlns="{NETCONF_SWITCH_NS}"/>'))
-        root = etree.fromstring(reply.xml.encode())
-        node = root.find(f".//{{{NETCONF_SWITCH_NS}}}switch-state")
-        return node.text.strip().lower() if node is not None and node.text else None
-
-    try:
-        return _do()
-    except Exception as e:
-        log.warning("NETCONF get failed on pooled session (%s); reconnecting once", e)
-        _netconf_drop(key)
-        return _do()
 
 # ---------------------------------------------------------------------------
-# gNOI — pooled gRPC channels with HTTP/2 keepalives
+# Devices. Any exception other than Rejected means that the session is lost.
 # ---------------------------------------------------------------------------
+class GnoiDevice:
+    def __init__(self, host, port):
+        self.address = "%s:%d" % (host, port)
+        self.channel = None
 
-# Standard gRPC channel options for surviving routed networks. gRPC does
-# NOT enable HTTP/2 keepalives by default; without these, an idle channel
-# goes completely silent and a stateful firewall will drop its flow after
-# the configured timeout. The next RPC then fails with UNAVAILABLE on a
-# socket the kernel still shows as ESTABLISHED.
-_GNOI_CHANNEL_OPTIONS = [
-    # Send a PING every KEEPALIVE_INTERVAL seconds.
-    ("grpc.keepalive_time_ms", KEEPALIVE_INTERVAL * 1000),
-    # Consider the connection dead if no ACK within 10 s.
-    ("grpc.keepalive_timeout_ms", 10000),
-    # Send PINGs even when no RPC is in flight. Without this, gRPC stays
-    # silent between calls and the firewall times the flow out anyway.
-    ("grpc.keepalive_permit_without_calls", 1),
-    # Permit server pings as well (symmetrical keepalive).
-    ("grpc.http2.min_ping_interval_without_data_ms", 10000),
-    # Do not cap how many pings we send without data.
-    ("grpc.http2.max_pings_without_data", 0),
-]
+    def open(self):
+        self.channel = grpc.insecure_channel(self.address)
+        grpc.channel_ready_future(self.channel).result(timeout=DEVICE_TIMEOUT)
+        self.stub = gnoi_grpc.QuantumGnoiSwitchingServiceStub(self.channel)
 
-# target = "host:port" → {"channel": Channel, "stub": Stub, "last": monotonic}
-_gnoi_pool: dict[str, dict] = {}
-_gnoi_pool_lock = threading.Lock()
+    def close(self):
+        if self.channel is not None:
+            self.channel.close()
 
+    def set_state(self, connected, keep_pattern):
+        r = self.stub.SetCrossConnect(gnoi_pb2.CrossConnectRequest(
+            state=connected, keep_pattern=keep_pattern), timeout=DEVICE_TIMEOUT)
+        if not r.success:
+            raise Rejected(r.message)
 
-def _gnoi_open(target):
-    log.info("gNOI pool: opening channel to %s", target)
-    channel = grpc.insecure_channel(target, options=_GNOI_CHANNEL_OPTIONS)
-    try:
-        grpc.channel_ready_future(channel).result(timeout=GNOI_TMO)
-    except grpc.FutureTimeoutError:
-        channel.close()
-        raise RuntimeError(f"gRPC channel to {target} not ready within {GNOI_TMO}s")
-    stub = gnoi_grpc.QuantumGnoiSwitchingServiceStub(channel)
-    log.info("gNOI pool: HTTP/2 keepalive enabled (%ds) for %s",
-             KEEPALIVE_INTERVAL, target)
-    return channel, stub
+    def set_pattern(self, slots, start):
+        request = gnoi_pb2.RatePatternRequest(start_time_ns=start, sent_time_ns=time.time_ns())
+        for configuration, holding_ns in slots:
+            request.slots.add(configuration=configuration, holding_ns=holding_ns)
+        r = self.stub.SetRatePattern(request, timeout=DEVICE_TIMEOUT)
+        if not r.success:
+            raise Rejected(r.message)
 
+    def get_state(self):
+        return self.stub.GetCrossConnectStatus(
+            gnoi_pb2.StatusRequest(), timeout=DEVICE_TIMEOUT).is_connected
 
-def _gnoi_reap_locked(now):
-    stale = [k for k, e in _gnoi_pool.items()
-             if now - e["last"] > CONN_IDLE_TTL]
-    for k in stale:
-        e = _gnoi_pool.pop(k)
-        log.info("gNOI pool: reaping idle channel %s", k)
-        try: e["channel"].close()
-        except Exception: pass
-    while len(_gnoi_pool) > CONN_MAX_POOL:
-        k = next(iter(_gnoi_pool))
-        e = _gnoi_pool.pop(k)
-        log.info("gNOI pool: evicting channel %s (pool full)", k)
-        try: e["channel"].close()
-        except Exception: pass
+    def get_pattern(self):
+        r = self.stub.GetRatePatternStatus(gnoi_pb2.StatusRequest(), timeout=DEVICE_TIMEOUT)
+        status = {k: getattr(r, k.replace("-", "_")) for k in STATUS_LEAVES}
+        return r.pattern, {k: v if isinstance(v, bool) else str(v) for k, v in status.items()}
 
 
-def _gnoi_acquire(target):
-    if not POOL_ENABLED:
-        _, stub = _gnoi_open(target)
-        return stub
-    with _gnoi_pool_lock:
-        _gnoi_reap_locked(time.monotonic())
-        entry = _gnoi_pool.get(target)
-        if entry is not None:
-            entry["last"] = time.monotonic()
-            return entry["stub"]
-        channel, stub = _gnoi_open(target)
-        _gnoi_pool[target] = {"channel": channel, "stub": stub,
-                              "last": time.monotonic()}
-        log.info("gNOI pool: size=%d", len(_gnoi_pool))
-        return stub
+class NetconfDevice:
+    def __init__(self, host, port):
+        self.host, self.port = host, port
+        self.manager = None
+
+    def open(self):
+        self.manager = nc_manager.connect(
+            host=self.host, port=self.port, username=NETCONF_USER, password=NETCONF_PASS,
+            hostkey_verify=False, allow_agent=False, look_for_keys=False,
+            device_params={"name": "default"}, timeout=DEVICE_TIMEOUT)
+
+    def close(self):
+        if self.manager is not None:
+            # Closes the transport without waiting for an answer of the device.
+            self.manager._session.close()
+
+    def _rpc(self, xml):
+        root = etree.fromstring(str(self.manager.dispatch(to_ele(xml))).encode())
+        if root.findtext("{*}success") != "true":
+            raise Rejected(root.findtext("{*}message") or "no answer")
+
+    def _get(self, leaves):
+        reply = self.manager.get(filter=(
+            "subtree", '<netconf-switch xmlns="%s">%s</netconf-switch>' % (NETCONF_NS, leaves)))
+        return etree.fromstring(reply.xml.encode()).find(".//{%s}netconf-switch" % NETCONF_NS)
+
+    def set_state(self, connected, keep_pattern):
+        self._rpc('<set-netconf-switch xmlns="%s"><state>%s</state><keep-pattern>%s</keep-pattern>'
+                  "</set-netconf-switch>" % (NETCONF_NS, str(connected).lower(),
+                                             str(keep_pattern).lower()))
+
+    def set_pattern(self, slots, start):
+        self._rpc(
+            '<set-rate-pattern xmlns="%s"><start-time-ns>%d</start-time-ns>'
+            "<sent-time-ns>%d</sent-time-ns>%s</set-rate-pattern>" % (
+                NETCONF_NS, start, time.time_ns(), "".join(
+                    "<slot><configuration>%d</configuration><holding-ns>%d</holding-ns></slot>" % s
+                    for s in slots)))
+
+    def get_state(self):
+        return self._get("<switch-state/>").findtext("{*}switch-state") == "true"
+
+    def get_pattern(self):
+        data = self._get("<rate-pattern/><rate-pattern-status/>")
+        status = {k: data.findtext("{*}rate-pattern-status/{*}" + k) for k in STATUS_LEAVES}
+        status["running"] = status["running"] == "true"
+        return data.findtext("{*}rate-pattern"), status
 
 
-def _gnoi_drop(target):
-    with _gnoi_pool_lock:
-        entry = _gnoi_pool.pop(target, None)
-    if entry:
-        log.warning("gNOI pool: dropping channel %s", target)
-        try: entry["channel"].close()
-        except Exception: pass
+DEVICES = {"gnoi": GnoiDevice, "netconf": NetconfDevice}
 
-
-def gnoi_set_crossconnect(host: str, port: int, state: bool) -> dict[str, Any]:
-    target = f"{host}:{port}"
-    log.info("gNOI SetCrossConnect target=%s state=%s", target, state)
-    req = gnoi_pb2.CrossConnectRequest(state=bool(state))
-
-    def _once():
-        stub = _gnoi_acquire(target)
-        return stub.SetCrossConnect(req, timeout=GNOI_TMO)
-
-    try:
-        resp = _once()
-    except grpc.RpcError as e:
-        if e.code() not in (grpc.StatusCode.UNAVAILABLE,
-                            grpc.StatusCode.UNKNOWN):
-            raise RuntimeError(
-                f"gRPC SetCrossConnect failed: {e.code().name}: {e.details()}"
-            )
-        log.warning("gNOI SetCrossConnect failed (%s); reconnecting once",
-                    e.code().name)
-        _gnoi_drop(target)
-        resp = _once()
-    return {"success": resp.success, "message": resp.message}
-
-
-def gnoi_get_crossconnect_status(host: str, port: int) -> dict[str, Any]:
-    target = f"{host}:{port}"
-    log.info("gNOI GetCrossConnectStatus target=%s", target)
-
-    def _once():
-        stub = _gnoi_acquire(target)
-        return stub.GetCrossConnectStatus(gnoi_pb2.StatusRequest(),
-                                          timeout=GNOI_TMO)
-
-    try:
-        resp = _once()
-    except grpc.RpcError as e:
-        if e.code() not in (grpc.StatusCode.UNAVAILABLE,
-                            grpc.StatusCode.UNKNOWN):
-            raise
-        log.warning("gNOI status failed (%s); reconnecting once", e.code().name)
-        _gnoi_drop(target)
-        resp = _once()
-    return {"is_connected": resp.is_connected, "switch_type": resp.switch_type}
 
 # ---------------------------------------------------------------------------
-# Rate patterns. slots = [[configuration, holding_ns], ...], empty = stop.
-# Both functions return the message and the times reported by the node.
+# gNMI server of a target
 # ---------------------------------------------------------------------------
+class Target(gnmi_pb2_grpc.gNMIServicer):
+    def __init__(self, name, protocol, device, port):
+        self.name, self.protocol, self.device, self.port = name, protocol, device, port
+        self.lock = threading.Lock()  # One request at a time, for both protocols
+        self.lost = threading.Event()
+        self.last = 0
 
-def gnoi_set_rate_pattern(host, port, slots, start_ns, sent_ns):
-    target = f"{host}:{port}"
-    log.info("gNOI SetRatePattern target=%s slots=%d", target, len(slots))
-    req = gnoi_pb2.RatePatternRequest(start_time_ns=start_ns, sent_time_ns=sent_ns)
-    for configuration, holding_ns in slots:
-        req.slots.add(configuration=configuration, holding_ns=holding_ns)
-    try:
-        r = _gnoi_acquire(target).SetRatePattern(req, timeout=GNOI_TMO)
-    except grpc.RpcError as e:
-        if e.code() != grpc.StatusCode.UNAVAILABLE:
-            raise RuntimeError(f"gRPC SetRatePattern failed: {e.code().name}: {e.details()}")
-        _gnoi_drop(target)
-        r = _gnoi_acquire(target).SetRatePattern(req, timeout=GNOI_TMO)
-    return {"ok": r.success, "message": r.message,
-            "received_time_ns": r.received_time_ns,
-            "start_time_ns": r.start_time_ns,
-            "replied_time_ns": r.replied_time_ns}
+    def run(self):
+        """Keeps the session open, and the server with it."""
+        reported = None
+        while True:
+            try:
+                self.device.open()
+                self.device.get_state()
+            except Exception as e:
+                if str(e) != reported:
+                    reported = str(e)
+                    log.warning("%s: no %s session: %s %s", self.name, self.protocol,
+                                type(e).__name__, e)
+                self._close()
+                time.sleep(RECONNECT_INTERVAL)
+                continue
+            reported = None
+            self.lost.clear()
+            self.last = time.monotonic()
+            server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+            gnmi_pb2_grpc.add_gNMIServicer_to_server(self, server)
+            server.add_insecure_port("[::]:%d" % self.port)
+            server.start()
+            log.info("%s: %s session open, gNMI on port %d", self.name, self.protocol, self.port)
+            while not self.lost.wait(KEEPALIVE_INTERVAL):
+                if time.monotonic() - self.last < KEEPALIVE_INTERVAL:
+                    continue
+                try:
+                    self._call(self.device.get_state)
+                except Exception:
+                    break
+            log.warning("%s: %s session lost", self.name, self.protocol)
+            server.stop(0.1).wait()
+            self._close()
 
-
-def netconf_set_rate_pattern(host, port, user, password, slots, start_ns, sent_ns):
-    from lxml import etree
-    log.info("NETCONF set-rate-pattern host=%s slots=%d", host, len(slots))
-    slots_xml = "".join(
-        f"<slot><configuration>{int(c)}</configuration><holding-ns>{int(h)}</holding-ns></slot>"
-        for c, h in slots)
-    rpc_ele = to_ele(
-        f'<set-rate-pattern xmlns="{NETCONF_SWITCH_NS}">'
-        f"<start-time-ns>{start_ns}</start-time-ns>"
-        f"<sent-time-ns>{sent_ns}</sent-time-ns>{slots_xml}</set-rate-pattern>")
-    key = _netconf_key(host, port, user, password)
-
-    def _do():
-        mgr, lock = _netconf_acquire(key)
-        with lock:
-            return str(mgr.dispatch(rpc_ele))
-
-    try:
-        reply = _do()
-    except Exception as e:
-        log.warning("NETCONF RPC failed on pooled session (%s); reconnecting once", e)
-        _netconf_drop(key)
-        reply = _do()
-    root = etree.fromstring(reply.encode())
-
-    def text(name):
-        found = root.xpath(f'//*[local-name()="{name}"]/text()')
-        return found[0] if found else ""
-
-    return {"ok": text("success") == "true", "message": text("message"),
-            "received_time_ns": int(text("received-time-ns") or 0),
-            "start_time_ns": int(text("start-time-ns") or 0),
-            "replied_time_ns": int(text("replied-time-ns") or 0)}
-
-# ---------------------------------------------------------------------------
-# HTTP server
-# ---------------------------------------------------------------------------
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "sdn-adapter/2.0"
-
-    def _json(self, code: int, body: Any) -> None:
-        raw = json.dumps(body).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
-    def _read_json(self) -> dict[str, Any]:
-        n = int(self.headers.get("Content-Length") or 0)
-        if n == 0:
-            return {}
-        return json.loads(self.rfile.read(n).decode())
-
-    def log_message(self, fmt, *args):
-        log.info("%s - %s", self.address_string(), fmt % args)
-
-    # -- GET --------------------------------------------------------------
-
-    def do_GET(self):
-        if self.path == "/healthz":
-            return self._json(200, {"status": "ok"})
-        if self.path == "/capabilities":
-            return self._json(200, {
-                "protocols": ["netconf", "gnoi"],
-                "routes": [
-                    "/netconf/switch",
-                    "/netconf/status",
-                    "/gnoi/crossconnect",
-                    "/gnoi/status",
-                    "/netconf/rate-pattern",
-                    "/gnoi/rate-pattern",
-                ],
-                "pool": {
-                    "enabled":          POOL_ENABLED,
-                    "keepalive_s":      KEEPALIVE_INTERVAL,
-                    "idle_ttl_s":       CONN_IDLE_TTL,
-                    "max_per_pool":     CONN_MAX_POOL,
-                    "netconf_open":     len(_netconf_pool),
-                    "gnoi_open":        len(_gnoi_pool),
-                },
-            })
-        return self._json(404, {"error": "not found"})
-
-    # -- POST -------------------------------------------------------------
-
-    def do_POST(self):
+    def _close(self):
         try:
-            body = self._read_json()
-        except json.JSONDecodeError as e:
-            return self._json(400, {"error": f"invalid json: {e}"})
+            self.device.close()
+        except Exception:
+            pass
 
+    def _call(self, function, *args):
+        with self.lock:
+            try:
+                return function(*args)
+            except Rejected:
+                raise
+            except Exception:
+                self.lost.set()
+                raise
+            finally:
+                self.last = time.monotonic()
+
+    def _request(self, context, function, *args):
         try:
-            if self.path == "/netconf/switch":
-                return self._handle_netconf_switch(body)
-            if self.path == "/netconf/status":
-                return self._handle_netconf_status(body)
-            if self.path == "/gnoi/crossconnect":
-                return self._handle_gnoi_crossconnect(body)
-            if self.path == "/gnoi/status":
-                return self._handle_gnoi_status(body)
-            if self.path in ("/gnoi/rate-pattern", "/netconf/rate-pattern"):
-                return self._handle_rate_pattern(body)
-            return self._json(404, {"error": "not found"})
-        except KeyError as e:
-            return self._json(400, {"error": f"missing field: {e}"})
+            return self._call(function, *args)
+        except Rejected as e:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except Exception as e:
-            log.exception("request failed")
-            return self._json(502, {"error": str(e)})
+            context.abort(grpc.StatusCode.UNAVAILABLE, "%s device: %s %s" % (
+                self.protocol, type(e).__name__, e))
 
-    # -- handlers ---------------------------------------------------------
+    def Capabilities(self, request, context):
+        return gnmi_pb2.CapabilityResponse(
+            supported_models=[gnmi_pb2.ModelData(
+                name="controller-quantum-switching", organization="Quantum SDN Project",
+                version=MODEL_VERSION)],
+            supported_encodings=[gnmi_pb2.JSON, gnmi_pb2.JSON_IETF, gnmi_pb2.PROTO],
+            gNMI_version="0.9.0")
 
-    def _handle_netconf_switch(self, body):
-        for f in ("host", "state"):
-            if f not in body:
-                return self._json(400, {"error": f"missing field: {f}"})
-        out = netconf_set_switch(
-            host=body["host"],
-            port=int(body.get("port", 8300)),
-            user=body.get("user", "sdn"),
-            password=body.get("password", "quantum"),
-            state=bool(body["state"]),
-        )
-        return self._json(200, {"ok": True, "reply": out})
+    def Get(self, request, context):
+        updates = []
+        for path in request.path:
+            leaf = path.elem[-1].name if path.elem else ""
+            if leaf == "state":
+                connected = self._request(context, self.device.get_state)
+                val = gnmi_pb2.TypedValue(string_val="enabled" if connected else "disabled")
+            elif leaf in ("rate-pattern", "rate-pattern-status"):
+                pattern, status = self._request(context, self.device.get_pattern)
+                val = (gnmi_pb2.TypedValue(string_val=pattern) if leaf == "rate-pattern" else
+                       gnmi_pb2.TypedValue(json_ietf_val=json.dumps(status).encode()))
+            else:
+                context.abort(grpc.StatusCode.NOT_FOUND, "unknown path")
+            updates.append(gnmi_pb2.Update(path=path, val=val))
+        return gnmi_pb2.GetResponse(notification=[gnmi_pb2.Notification(
+            prefix=request.prefix, timestamp=time.time_ns(), update=updates)])
 
-    def _handle_netconf_status(self, body):
-        if "host" not in body:
-            return self._json(400, {"error": "missing field: host"})
-        out = netconf_get_switch(
-            host=body["host"],
-            port=int(body.get("port", 8300)),
-            user=body.get("user", "sdn"),
-            password=body.get("password", "quantum"),
-        )
-        return self._json(200, {"ok": True, "state": out})
+    def Set(self, request, context):
+        """Same rules as the gNMI server of the node."""
+        values = {p.elem[-1].name: {"state": "disabled", "rate-pattern": "none"}.get(p.elem[-1].name)
+                  for p in request.delete if p.elem}
+        for u in list(request.replace) + list(request.update):
+            values[u.path.elem[-1].name if u.path.elem else ""] = u.val.string_val.strip()
+        log.info("%s: Set %s", self.name, values)
+        state, pattern = values.pop("state", None), values.pop("rate-pattern", None)
+        if values or state not in (None, "enabled", "disabled"):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "unknown path or value")
+        if pattern not in (None, "none") or (pattern and state is None):
+            try:
+                slots, start = parse_pattern(pattern)
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            self._request(context, self.device.set_pattern, slots, start)
+        elif state:
+            self._request(context, self.device.set_state, state == "enabled", pattern is None)
+        return gnmi_pb2.SetResponse(
+            prefix=request.prefix, timestamp=time.time_ns(),
+            response=[gnmi_pb2.UpdateResult(op=gnmi_pb2.UpdateResult.DELETE, path=p)
+                      for p in request.delete] +
+                     [gnmi_pb2.UpdateResult(op=gnmi_pb2.UpdateResult.UPDATE, path=u.path)
+                      for u in list(request.replace) + list(request.update)])
 
-    def _handle_gnoi_crossconnect(self, body):
-        for f in ("host", "state"):
-            if f not in body:
-                return self._json(400, {"error": f"missing field: {f}"})
-        out = gnoi_set_crossconnect(
-            host=body["host"],
-            port=int(body.get("port", 50051)),
-            state=bool(body["state"]),
-        )
-        return self._json(200, {"ok": bool(out.get("success")), "reply": out})
 
-    def _handle_gnoi_status(self, body):
-        if "host" not in body:
-            return self._json(400, {"error": "missing field: host"})
-        out = gnoi_get_crossconnect_status(
-            host=body["host"],
-            port=int(body.get("port", 50051)),
-        )
-        return self._json(200, {"ok": True, "reply": out})
-
-    def _handle_rate_pattern(self, body):
-        pattern = (body["slots"], int(body.get("start_time_ns", 0)),
-                   int(body.get("sent_time_ns", 0)))
-        if self.path == "/gnoi/rate-pattern":
-            out = gnoi_set_rate_pattern(
-                body["host"], int(body.get("port", 50051)), *pattern)
-        else:
-            out = netconf_set_rate_pattern(
-                body["host"], int(body.get("port", 8300)), body.get("user", "sdn"),
-                body.get("password", "quantum"), *pattern)
-        return self._json(200, out)
-
-def main() -> None:
-    server = ThreadingHTTPServer((BIND, PORT), Handler)
-    log.info("sdn-adapter listening on %s:%d", BIND, PORT)
-    server.serve_forever()
+def main():
+    threads = []
+    for item in filter(None, (t.strip() for t in TARGETS.split(";"))):
+        name, _, rest = item.partition("=")
+        protocol, address, port = rest.split(",")
+        host, _, device_port = address.rpartition(":")
+        target = Target(name, protocol, DEVICES[protocol](host, int(device_port)), int(port))
+        threads.append(threading.Thread(target=target.run, name=name))
+        threads[-1].start()
+    if not threads:
+        sys.exit("TARGETS is empty")
+    log.info("%d targets", len(threads))
+    for thread in threads:
+        thread.join()
 
 
 if __name__ == "__main__":

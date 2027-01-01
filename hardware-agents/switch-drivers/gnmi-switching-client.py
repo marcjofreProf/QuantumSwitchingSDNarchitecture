@@ -34,6 +34,10 @@ except ModuleNotFoundError as e:
     print("[HINT] Ensure the bootstrap script has compiled gnmi.proto into gnmi_pb2.py.")
     sys.exit(1)
 
+STATE_PATH = gnmi_pb2.Path(elem=[gnmi_pb2.PathElem(name="switching"),
+                                 gnmi_pb2.PathElem(name="state")])
+
+
 class QuantumGNMIClient:
     def __init__(self, host, port=50051):
         self.target = f"{host}:{port}"
@@ -42,8 +46,7 @@ class QuantumGNMIClient:
 
     def check_status(self):
         print(f"[*] Querying gNMI status from {self.target}...")
-        path = gnmi_pb2.Path()
-        request = gnmi_pb2.GetRequest(path=[path], encoding=gnmi_pb2.JSON)
+        request = gnmi_pb2.GetRequest(path=[STATE_PATH], encoding=gnmi_pb2.JSON)
         try:
             response = self.stub.Get(request, timeout=5)
             val = "UNKNOWN"
@@ -58,13 +61,12 @@ class QuantumGNMIClient:
             sys.exit(1)
 
     def set_connection(self, connect: bool):
-        target_state = "ENABLED" if connect else "DISABLED"
+        target_state = "enabled" if connect else "disabled"
         action = "CONNECTING" if connect else "DISCONNECTING"
         print(f"[*] {action} node via gNMI at {self.target}...")
         
-        path = gnmi_pb2.Path()
         typed_val = gnmi_pb2.TypedValue(string_val=target_state)
-        update_op = gnmi_pb2.Update(path=path, val=typed_val)
+        update_op = gnmi_pb2.Update(path=STATE_PATH, val=typed_val)
         
         request = gnmi_pb2.SetRequest(update=[update_op])
         try:

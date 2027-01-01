@@ -137,30 +137,29 @@ EOF
 chmod 600 "$QUANTUM_SDN_CONF"
 
 # ---------------------------------------------------------------------------
-# Render inventory/devices/<QUANTUM_NODE_ID>.yaml from its template.
+# Render the targets of the node in inventory/devices/ from the template.
 #
-# The tracked source is <node>.yaml.template, which carries the placeholder
-# {{QUANTUM_NODE_IP}}. This step substitutes the resolved address so the
-# rendered file matches what register-devices.sh expects. The rendered file
-# is listed in .gitignore, so rendering it on every bootstrap does not
-# dirty the working tree.
-#
-# If the template is missing, warn and continue: register-devices.sh will
-# fall back to its environment override, and the entity will still be
-# registered with the correct address.
+# The node has one target for each southbound protocol in onos-topo. The gNMI
+# target is the node itself. The gNOI and NETCONF targets are ports of
+# sdn-adapter, the southbound plugin. The rendered files are listed in
+# .gitignore, so rendering them does not dirty the working tree.
 # ---------------------------------------------------------------------------
 INVENTORY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/inventory/devices"
-TEMPLATE_FILE="${INVENTORY_DIR}/${QUANTUM_NODE_ID}.yaml.template"
-RENDERED_FILE="${INVENTORY_DIR}/${QUANTUM_NODE_ID}.yaml"
+TEMPLATE_FILE="${INVENTORY_DIR}/quantum-node.yaml.template"
+ADAPTER_HOST="sdn-adapter.micro-onos.svc.cluster.local"
+ADAPTER_TARGETS="${QUANTUM_NODE_ID}-gnoi=gnoi,${QUANTUM_NODE_IP}:50051,9341;${QUANTUM_NODE_ID}-netconf=netconf,${QUANTUM_NODE_IP}:8300,9342"
 
-if [ -f "$TEMPLATE_FILE" ]; then
-    sed "s|{{QUANTUM_NODE_IP}}|${QUANTUM_NODE_IP}|g" \
-        "$TEMPLATE_FILE" > "$RENDERED_FILE"
-    log_success "Rendered $RENDERED_FILE from template"
-else
-    log_warn "Template $TEMPLATE_FILE not found; skipping inventory render."
-    log_warn "register-devices.sh will use the environment override instead."
-fi
+[ -f "$TEMPLATE_FILE" ] || log_error "Template $TEMPLATE_FILE not found."
+
+render_target() {
+    sed -e "s|{{TARGET_ID}}|$1|g" -e "s|{{TARGET_ADDRESS}}|$2|g" \
+        "$TEMPLATE_FILE" > "${INVENTORY_DIR}/$1.yaml"
+    log_success "Rendered target $1 ($2)"
+}
+
+render_target "$QUANTUM_NODE_ID"            "${QUANTUM_NODE_IP}:50051"
+render_target "${QUANTUM_NODE_ID}-gnoi"     "${ADAPTER_HOST}:9341"
+render_target "${QUANTUM_NODE_ID}-netconf"  "${ADAPTER_HOST}:9342"
 
 log_info "Deployment configuration:"
 log_info "  CONTROLLER_HOST = $CONTROLLER_HOST"
@@ -1309,7 +1308,7 @@ deploy_cloud_native_uonos() {
         "$SCRIPT_DIR/sdn-controller/northbound-interfaces/restconf-gateway/deploy.yaml"
 
     # Push the resolved node identity into the deployment so gateway.py
-    # builds KNOWN_DEVICES from the actual values rather than its defaults.
+    # uses the actual values rather than its defaults.
     log_info "Configuring gateway with node identity ($QUANTUM_NODE_ID / $QUANTUM_NODE_IP)..."
     kubectl -n micro-onos set env deployment/restconf-gateway \
         QUANTUM_NODE_ID="$QUANTUM_NODE_ID" \
@@ -1430,7 +1429,7 @@ ensure_controller_endpoints_reachable() {
     # kube-proxy needs a moment to install the DNAT rules after the patch,
     # so probe with a bounded retry rather than a single shot.
     local deadline=$(( $(date +%s) + 30 ))
-    for svc_port in "onos-config:5150" "restconf-gateway:8181" "restconf-gateway:9339"; do
+    for svc_port in "onos-config:5150" "restconf-gateway:8181"; do
         local name="${svc_port%%:*}"
         local port="${svc_port##*:}"
         local ok=false
@@ -1482,6 +1481,7 @@ deploy_sdn_adapter_and_topo_aspects() {
     # 2. Deploy SDN Adapter from the tracked manifest
     log_info "Applying sdn-adapter manifest..."
     kubectl apply -f "${adapter_dir}/deploy.yaml"
+    kubectl -n micro-onos set env deployment/sdn-adapter TARGETS="$ADAPTER_TARGETS" >/dev/null
 
     # 3. Wait for the sdn-adapter deployment to become ready
     log_info "Waiting for sdn-adapter pod to be ready..."
@@ -1497,13 +1497,16 @@ deploy_sdn_adapter_and_topo_aspects() {
         exit 1
     }
 
-    # 4b. Probe the live HTTP API
-    log_info "Probing sdn-adapter /healthz..."
-    if ! kubectl exec -n micro-onos deployment/sdn-adapter -- \
-            curl -sf http://localhost:8080/healthz >/dev/null; then
-        log_error "SDN Adapter /healthz probe failed."
-        exit 1
-    fi
+    # 4b. The ports of the plugin listen only while the node is connected
+    log_info "Checking the sessions of sdn-adapter with the node..."
+    for port in 9341 9342; do
+        if kubectl exec -n micro-onos deployment/sdn-adapter -- \
+                timeout 30 sh -c "until python3 -c 'import socket; socket.create_connection((\"localhost\", $port), 2)' 2>/dev/null; do sleep 1; done"; then
+            log_success "  Port $port open (session with the node established)."
+        else
+            log_warn "  Port $port closed: no session with ${QUANTUM_NODE_IP}. It opens when the node answers."
+        fi
+    done
 
     # 5. Verify topology registration
     log_info "Verifying onos-topo configuration..."
@@ -1543,8 +1546,8 @@ register_inventory_devices() {
         return 1
     fi
 
-    if [ ! -f "./inventory/gnmi_set_with_ext.py" ]; then
-        log_error "inventory/gnmi_set_with_ext.py not found."
+    if [ ! -f "./inventory/gnmi_set.py" ]; then
+        log_error "inventory/gnmi_set.py not found."
         return 1
     fi
 
@@ -1554,7 +1557,7 @@ register_inventory_devices() {
     fi
 
     chmod +x "./inventory/register-devices.sh"
-    chmod +x "./inventory/gnmi_set_with_ext.py"
+    chmod +x "./inventory/gnmi_set.py"
     ./inventory/register-devices.sh || {
         log_error "Device registration failed."
         return 1

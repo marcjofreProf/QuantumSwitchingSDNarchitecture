@@ -1,0 +1,29 @@
+# Template for the targets of a quantum node in onos-topo.
+#
+# The bootstrap renders this file on every run, once for each southbound
+# protocol, with the values of ~/.quantum-sdn/config.env:
+#
+#   <node>.yaml          gNMI     address of the node, port 50051
+#   <node>-gnoi.yaml     gNOI     port 9341 of sdn-adapter
+#   <node>-netconf.yaml  NETCONF  port 9342 of sdn-adapter
+#
+# onos-config speaks gNMI to the three addresses. The rendered files are ignored
+# by git (see .gitignore) and overwritten on the next bootstrap run.
+
+id: "{{TARGET_ID}}"
+kind_id: "controller-quantum-switching"
+display_name: "Quantum Switch {{TARGET_ID}}"
+address: "{{TARGET_ADDRESS}}"
+kind: "controller-quantum-switching"
+version: "1.0.0"
+role: "quantum-switch"
+
+aspects:
+  onos.topo.Configurable:
+    address: "{{TARGET_ADDRESS}}"
+    type: "controller-quantum-switching"
+    version: "1.0.0"
+
+  onos.topo.TLSOptions:
+    plain: true
+    insecure: true

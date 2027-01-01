@@ -117,7 +117,7 @@ cp "${YANG_SRC}" "${YANG_DST}"
 # Derive its revision from the YANG file so the two never drift apart.
 YANG_REVISION=$(grep -oE 'revision[[:space:]]+[0-9]{4}-[0-9]{2}-[0-9]{2}' "${YANG_DST}" \
                 | head -n1 | awk '{print $2}')
-YANG_REVISION=${YANG_REVISION:-2026-08-29}
+YANG_REVISION=${YANG_REVISION:-2027-01-01}
 
 cat > "${PLUGIN_DIR}/metadata.yaml" <<EOF
 name: controller-quantum-switching
@@ -576,17 +576,15 @@ for cfg in device_configs:
 PYEOF
 
 # ---------------------------------------------------------------------------
-# Phase 3: Register devices with onos-config directly via gNMI extensions
+# Phase 3: First configuration of each device in onos-config
 #
-# onos-config reads onos-topo ONCE at startup and does not automatically
-# pick up entities added later (known limitation). Extensions 101 (version)
-# and 102 (type) tell onos-config which model plugin to use for a target
-# it does not know about, allowing it to store config internally without
-# needing the device to be reachable.
+# onos-config watches onos-topo and reads the type and the version of each
+# target in its Configurable aspect. This Set checks that the target and its
+# model plugin are accepted, and it leaves the switch disconnected.
 # ---------------------------------------------------------------------------
 echo
 echo "=================================================================="
-echo "  Registering devices with onos-config via gNMI extensions"
+echo "  First configuration of the devices in onos-config"
 echo "=================================================================="
 
 # -------------------------------------------------------------------------
@@ -699,10 +697,10 @@ fi
 # Count Set failures so we can report accurately at the end
 SET_FAILURES=0
 
-# Run the extension-based registration for each device
+# Run the first configuration for each device
 for cfg in "${REGISTERED_DEVICES[@]}"; do
     # Read kind and version from the YAML
-    yaml_file=$(grep -l "id:\s*[\"']\?${cfg}[\"']\?" "$DEVICES_DIR"/*.yaml 2>/dev/null | head -n1)
+    yaml_file=$(grep -lE "^id:\s*[\"']?${cfg}[\"']?\s*$" "$DEVICES_DIR"/*.yaml 2>/dev/null | head -n1)
     if [ -z "$yaml_file" ]; then
         echo "[!] Could not find YAML for device '$cfg'; skipping."
         continue
@@ -716,22 +714,18 @@ for cfg in "${REGISTERED_DEVICES[@]}"; do
     dev_version=${dev_version:-1.0.x}
 
     echo
-    echo "[*] Sending Set with extensions to onos-config for '$cfg'"
+    echo "[*] Sending Set to onos-config for '$cfg'"
     echo "    type='$dev_type' version='$dev_version'"
 
     # Per-device path/value
     # Every device registered with kind_id=controller-quantum-switching uses
-    # the same custom model plugin. Its only writable leaf is /switching/state.
-    # The old /system/config/motd-banner path belonged to the devicesim
-    # model, which is no longer the kind used for devicesim-1.
+    # the same custom model plugin. Registering must not connect the switch.
     set_path="/switching/state"
-    set_value="enabled"
+    set_value="disabled"
 
-    timeout -k 5 30 "$VENV_PY" "$(dirname "$0")/gnmi_set_with_ext.py" \
+    timeout -k 5 30 "$VENV_PY" "$(dirname "$0")/gnmi_set.py" \
         --address "${ONOS_CONFIG_ADDR}" \
         --target "$cfg" \
-        --type "$dev_type" \
-        --version "$dev_version" \
         --path "$set_path" \
         --value "$set_value" \
         --cert "${CERT_DIR}/client1.crt" \

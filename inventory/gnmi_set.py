@@ -11,24 +11,6 @@ if PROTO_DIR not in sys.path:
 
 import gnmi_pb2 as gnmi
 import gnmi_pb2_grpc as gnmi_grpc
-from github.com.openconfig.gnmi.proto.gnmi_ext import gnmi_ext_pb2 as gnmi_ext
-
-
-def build_extensions(version: str, device_type: str):
-    """Build gNMI extensions 101 (version) and 102 (type)."""
-    ext_ver = gnmi_ext.Extension(
-        registered_ext=gnmi_ext.RegisteredExtension(
-            id=101,
-            msg=version.encode("utf-8"),
-        )
-    )
-    ext_type = gnmi_ext.Extension(
-        registered_ext=gnmi_ext.RegisteredExtension(
-            id=102,
-            msg=device_type.encode("utf-8"),
-        )
-    )
-    return [ext_ver, ext_type]
 
 
 def build_path(target: str, path_str: str):
@@ -46,13 +28,9 @@ def main():
     p.add_argument("--address", required=True,
                    help="onos-config gRPC endpoint, e.g. localhost:5150")
     p.add_argument("--target", required=True,
-                   help="Device/target ID, e.g. devicesim-1")
-    p.add_argument("--type", required=True,
-                   help="Device type matching a loaded model plugin")
-    p.add_argument("--version", required=True,
-                   help="Model version matching the model plugin")
+                   help="Device/target ID, e.g. quantum-node-1")
     p.add_argument("--path", required=True,
-                   help="Path relative to target, e.g. /system/config/motd-banner")
+                   help="Path relative to target, e.g. /switching/state")
     p.add_argument("--value", required=True,
                    help="String value to set")
     p.add_argument("--cert", required=True, help="Client cert (PEM)")
@@ -95,7 +73,6 @@ def main():
                 val=gnmi.TypedValue(string_val=args.value),
             )
         ],
-        extension=build_extensions(args.version, args.type),
     )
 
     try:

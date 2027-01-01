@@ -4,20 +4,20 @@ import os
 import time
 import subprocess
 
+current_dir = os.path.dirname(os.path.abspath(__file__))
+
 # --- ELEGANT VENV AUTO-DISCOVERY ---
 try:
     import ncclient
 except ModuleNotFoundError:
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    venv_python = os.path.abspath(os.path.join(current_dir, '../.venv/bin/python3'))
+    venv_python = os.path.abspath(os.path.join(current_dir, '../../.venv/bin/python3'))
     if os.path.exists(venv_python):
         os.execl(venv_python, venv_python, *sys.argv)
     else:
         print("[ERROR] 'ncclient' missing and '.venv' not found. Run the bootstrap script first.")
         sys.exit(1)
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-script_path = os.path.abspath(os.path.join(current_dir, '../scripts/netconf-switching-client.py'))
+script_path = os.path.abspath(os.path.join(current_dir, '../switch-drivers/netconf-switching-client.py'))
 
 def run_test(ip):
     print(f"\n--- Starting Automated NETCONF Hardware Switching Test on {ip} ---")

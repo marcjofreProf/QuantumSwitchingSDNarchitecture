@@ -3,5 +3,5 @@ version: 1.0.0
 description: "Model plugin for Quantum SDN cross-connect operations"
 modules:
   - name: controller-quantum-switching
-    revision: 2026-12-31
+    revision: 2027-01-01
     organization: Quantum SDN Project

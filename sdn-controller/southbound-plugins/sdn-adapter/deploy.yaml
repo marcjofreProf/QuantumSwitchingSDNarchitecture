@@ -22,52 +22,32 @@ spec:
     spec:
       containers:
         - name: sdn-adapter
-          image: sdn-adapter:2.1.1
+          image: sdn-adapter:3.0.0
           imagePullPolicy: IfNotPresent
           ports:
-            - name: http
-              containerPort: 8080
+            - name: gnmi-gnoi
+              containerPort: 9341
+              protocol: TCP
+            - name: gnmi-netconf
+              containerPort: 9342
               protocol: TCP
           env:
-            - name: ADAPTER_PORT
-              value: "8080"
-            - name: ADAPTER_BIND
-              value: "0.0.0.0"
-            - name: NETCONF_TIMEOUT
-              value: "10"
-            - name: GNOI_TIMEOUT
-              value: "15"
-            # Connection pooling + keepalives for routed networks.
-            # Set POOL_ENABLED=false to fall back to per-request
-            # connections (useful for isolating network issues).
-            - name: POOL_ENABLED
-              value: "true"
+            # Targets of onos-config: name=protocol,device_host:port,gnmi_port;...
+            # Overridden by the bootstrap with the values of the deployment.
+            - name: TARGETS
+              value: "quantum-node-1-gnoi=gnoi,172.21.128.254:50051,9341;quantum-node-1-netconf=netconf,172.21.128.254:8300,9342"
+            # The same values are used for both protocols.
+            - name: DEVICE_TIMEOUT
+              value: "5"
             - name: KEEPALIVE_INTERVAL
-              value: "30"
-            - name: CONN_IDLE_TTL
-              value: "60"
-            - name: CONN_MAX_POOL
-              value: "16"
+              value: "10"
+            - name: RECONNECT_INTERVAL
+              value: "2"
             - name: NETCONF_USER
               value: "sdn"
             - name: NETCONF_PASS
               value: "quantum"
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 3
-            periodSeconds: 5
-            timeoutSeconds: 2
-            failureThreshold: 3
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 10
-            periodSeconds: 15
-            timeoutSeconds: 3
-            failureThreshold: 3
+          # There are no probes: the ports listen only while the device is connected.
           resources:
             requests:
               cpu: "100m"
@@ -95,7 +75,11 @@ spec:
   selector:
     app: sdn-adapter
   ports:
-    - name: http
-      port: 8080
-      targetPort: http
+    - name: gnmi-gnoi
+      port: 9341
+      targetPort: gnmi-gnoi
+      protocol: TCP
+    - name: gnmi-netconf
+      port: 9342
+      targetPort: gnmi-netconf
       protocol: TCP

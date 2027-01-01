@@ -7,6 +7,11 @@ module controller-quantum-switching {
     contact "SDN Architecture Team <sdn@example.com>";
     description "Quantum Switching Model";
 
+    revision 2027-01-01 {
+        description "Add rate-pattern-status.";
+        reference "RFC 8407 Compliance";
+    }
+
     revision 2026-12-31 {
         description "Add rate-pattern.";
         reference "RFC 8407 Compliance";
@@ -28,13 +33,49 @@ module controller-quantum-switching {
                     description "Disable switching.";
                 }
             }
-            default enabled;
+            default disabled;
             description "Switching operational state.";
         }
         leaf rate-pattern {
             type string;
             description "Rate pattern, as configuration:holding_us,...@start_time_ns
                 (UTC, ns since 1970). The value none stops the pattern.";
+        }
+        container rate-pattern-status {
+            config false;
+            description "Status of the rate pattern, read in the node. Times in UTC, ns since 1970.";
+            leaf running {
+                type boolean;
+                description "The node is repeating a pattern.";
+            }
+            leaf start-time-ns {
+                type int64;
+                description "Start of the pattern.";
+            }
+            leaf changes {
+                type uint64;
+                description "Changes of configuration since the start.";
+            }
+            leaf mean-delay-ns {
+                type int64;
+                description "Mean delay of the changes from the scheduled time.";
+            }
+            leaf max-delay-ns {
+                type int64;
+                description "Maximum delay of the changes from the scheduled time.";
+            }
+            leaf missed {
+                type uint64;
+                description "Times that a complete slot was lost.";
+            }
+            leaf received-time-ns {
+                type int64;
+                description "Reception of the last pattern in the node.";
+            }
+            leaf replied-time-ns {
+                type int64;
+                description "Last pattern stored in the node.";
+            }
         }
     }
 }

@@ -22,21 +22,16 @@ spec:
     spec:
       containers:
         - name: restconf-gateway
-          image: quantum-restconf-gateway:1.4.1
+          image: quantum-restconf-gateway:2.0.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: restconf
               containerPort: 8181
               protocol: TCP
-            - name: gnmi
-              containerPort: 9339
-              protocol: TCP
           env:
-            # gNMI northbound (existing path)
+            # gNMI server of onos-config, used for all the southbound protocols
             - name: GNMI_TARGET
               value: "onos-config.micro-onos.svc.cluster.local:5150"
-            - name: GNMI_TARGET_DEVICE
-              value: "devicesim-1"
             - name: TLS_CERT
               value: "/etc/onos/certs/tls.crt"
             - name: TLS_KEY
@@ -44,15 +39,7 @@ spec:
             - name: TLS_CA
               value: "/etc/onos/certs/tls.cacrt"
             - name: GNMI_TIMEOUT
-              value: "5"
-            - name: KEEPALIVE_INTERVAL
-              value: "30"
-
-            # Southbound adapter (NETCONF / gNOI)
-            - name: ADAPTER_URL
-              value: "http://sdn-adapter.micro-onos.svc:8080"
-            - name: ADAPTER_TIMEOUT
-              value: "10"
+              value: "15"
 
             # Physical node identity. Overridden at apply time by the
             # bootstrap via `kubectl set env`, based on the values the
@@ -61,16 +48,6 @@ spec:
               value: "quantum-node-1"
             - name: QUANTUM_NODE_IP
               value: "172.21.128.254"
-
-            # Device-side southbound ports / creds
-            - name: NETCONF_PORT
-              value: "8300"
-            - name: GNOI_PORT
-              value: "50051"
-            - name: NETCONF_USER
-              value: "sdn"
-            - name: NETCONF_PASS
-              value: "quantum"
           volumeMounts:
             - name: onos-config-certs
               mountPath: /etc/onos/certs
@@ -122,8 +99,4 @@ spec:
     - name: restconf
       port: 8181
       targetPort: restconf
-      protocol: TCP
-    - name: gnmi
-      port: 9339
-      targetPort: gnmi
       protocol: TCP

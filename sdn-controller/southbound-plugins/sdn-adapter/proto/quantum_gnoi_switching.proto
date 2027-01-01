@@ -6,11 +6,12 @@ service QuantumGnoiSwitchingService {
   rpc SetCrossConnect (CrossConnectRequest) returns (CrossConnectResponse);
   rpc GetCrossConnectStatus (StatusRequest) returns (StatusResponse);
   rpc SetRatePattern (RatePatternRequest) returns (RatePatternResponse);
-  rpc GetRatePatternStatus (StatusRequest) returns (RatePatternStatus);  
+  rpc GetRatePatternStatus (StatusRequest) returns (RatePatternStatus);
 }
 
 message CrossConnectRequest {
   bool state = 1; // true = CONNECTED, false = DISCONNECTED
+  bool keep_pattern = 2; // true = connecting does not stop a running rate pattern
 }
 
 message CrossConnectResponse {
@@ -53,4 +54,7 @@ message RatePatternStatus {
   int64 mean_delay_ns = 4;    // Delay of the changes from the scheduled time
   int64 max_delay_ns = 5;
   uint64 missed = 6;          // Times that a complete slot was lost
+  string pattern = 7;         // configuration:holding_us,...@start_time_ns or none
+  int64 received_time_ns = 8; // Reception of the last pattern in the node
+  int64 replied_time_ns = 9;  // Last pattern stored
 }

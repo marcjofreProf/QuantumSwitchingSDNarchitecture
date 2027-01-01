@@ -5,40 +5,32 @@ This project works in tandem with the data plane repository: [QuantumNodeSwitchi
 
 ```text
 quantum-sdn-architecture/
-├── .github/workflows/          # CI/CD pipelines (linting, container builds)
-├── deploy/                     # Infrastructure as Code (IaC) for 6G-OpenLab
-│   ├── k8s-cluster/            # Kubernetes bootstrapping scripts/manifests
-│   └── vm-provisioning/        # Terraform/Ansible for the µONOS VM
-├── docs/                       # Architecture schematics, PDFs, and API references
-├── hardware-agents/            # Device-level execution and translation
-│   ├── gnoi-targets/           # Lightweight gNOI server stubs for physical switches
-│   ├── netconf-servers/        # NETCONF server stubs for standardized switch management
-│   └── switch-drivers/         # Vendor API scripts
-├── inventory/                  # Quantum device target declarations & auto-registration
-│   ├── devices/                # YAML definition files for simulators and switches
-│   └── register-devices.sh     # Registration runner targeting onos-topo
-├── orchestration/              # Open Source MANO (OSM) integration
-│   ├── osm-packages/           # Network Service (NS) and CNF descriptors
-│   └── yang-models/            # Standardized YANG models for orchestration
-├── sdn-controller/             # µONOS deployment and custom microservices
-│   ├── apps/                   # Custom µONOS apps for optical/quantum circuit pathing
-│   ├── northbound-interfaces/  # gNMI streaming telemetry and RESTCONF endpoints
-│   └── southbound-plugins/     # gNOI, gRPC, and NETCONF adapter implementations
-├── scripts/                    # Developer utility scripts (setup, dummy traffic)
-├── tests/                      # Validation and benchmarking
-│   ├── e2e-path-provisioning/  # End-to-end tests for Port A to Port B mapping
-│   └── latency-benchmarks/     # Control-plane to data-plane sub-millisecond tests
-├── workloads/                  # 5G/6G containerized network functions
-│   └── open5gs/                # Helm charts/Kustomize files for Open5GS pods
-└── bootstrap-quantum-switching-sdn.sh
+├── hardware-agents/            # Debug clients for a node, without the controller
+│   ├── gnmi-targets/           # gNMI check of a node
+│   ├── gnoi-targets/           # gNOI check of a node
+│   ├── netconf-servers/        # NETCONF check of a node
+│   └── switch-drivers/         # Command line clients
+├── inventory/                  # Targets of onos-topo
+│   ├── devices/                # Template of the targets of a node
+│   ├── gnmi_set.py             # First configuration of a target
+│   └── register-devices.sh     # Model plugin and registration in onos-topo
+├── onos-helm-charts/           # Helm charts of µONOS
+├── orchestration/
+│   └── yang-models/            # YANG model of the model plugin
+├── proto/                      # gNOI service of the node
+├── sdn-controller/
+│   ├── northbound-interfaces/  # RESTCONF gateway and model plugin
+│   └── southbound-plugins/     # sdn-adapter: gNOI and NETCONF targets of onos-config
+├── tests/e2e-path-provisioning/ # Check of the six protocol paths
+├── bootstrap-quantum-switching-sdn.sh
 └── uninstall-bootstrap-quantum-switching-sdn.sh
 ```
 
 # Quantum switching SDN Architecture
 
-An ultra-low latency, pure circuit-switched Software Defined Networking (SDN) architecture designed for quantum data planes. 
+A circuit-switched Software Defined Networking (SDN) architecture designed for quantum data planes. 
 
-Because packet inspection cannot be performed on a single photon without destroying its quantum state, traditional header-parsing pipelines (like P4) are unusable. This architecture relies on a **microONOS (µONOS)** control plane paired with **gNOI over gRPC** and **NETCONF** to bypass heavy datastore commits and XML parsing, achieving the sub-millisecond execution speeds required for dynamic quantum path provisioning.
+Because packet inspection cannot be performed on a single photon without destroying its quantum state, traditional header-parsing pipelines (like P4) are unusable. This architecture relies on a **microONOS (µONOS)** control plane with gNMI, gNOI and NETCONF nodes. The fast switching is executed locally in the node, following a rate pattern, and the controller updates the pattern.
 
 Designed for deployment on the **6G-OpenLab** infrastructure.
 
@@ -50,41 +42,13 @@ The architecture decouples device management from the controller deployment pipe
 
 **Concept**
 
-- **Template + rendered file.** The tracked source for each device is `inventory/devices/<node-id>.yaml.template`. On every bootstrap run, `bootstrap-quantum-switching-sdn.sh` renders it to `inventory/devices/<node-id>.yaml`, substituting `{{QUANTUM_NODE_IP}}` with the value written to `~/.quantum-sdn/config.env`. The rendered `.yaml` is listed in `.gitignore` and must never be edited by hand — it is overwritten on the next bootstrap.
+- **Template + rendered files.** The tracked source is `inventory/devices/quantum-node.yaml.template`. On every bootstrap run, `bootstrap-quantum-switching-sdn.sh` renders it once for each southbound protocol, with the node of `~/.quantum-sdn/config.env`: `<node-id>.yaml` (gNMI), `<node-id>-gnoi.yaml` and `<node-id>-netconf.yaml`. The rendered files are listed in `.gitignore` and must not be edited by hand, because they are overwritten on the next bootstrap.
 - **Automated provisioning.** `./inventory/register-devices.sh` reads the rendered YAML, sets the `onos.topo.Configurable` and `onos.topo.TLSOptions` aspects on the corresponding entity, and pushes the address into `onos-topo`. `onos-config` then opens a southbound gNMI channel to that address using its built-in client — no plugin change is required.
 - **Single source of truth for the address.** The physical node address lives in `~/.quantum-sdn/config.env` (written once by the bootstrap) and in the rendered YAML. Editing the tracked template's address has no effect on a deployment; edit the config file or delete it and re-run the bootstrap to be re-prompted.
 
 **Adding a new quantum device**
 
-1. Create the template inside `inventory/devices/` (e.g. `inventory/devices/quantum-node-2.yaml.template`):
-
-   ```yaml
-   id: "quantum-node-2"
-   kind_id: "controller-quantum-switching"
-   display_name: "Physical BeagleBone Quantum Switch 2"
-   address: "{{QUANTUM_NODE_IP}}:50051"
-   kind: "controller-quantum-switching"
-   version: "1.0.0"
-   role: "quantum-switch"
-
-   protocols:
-     - name: "gnmi"
-       port: 50051
-     - name: "gnoi"
-       port: 50051
-     - name: "netconf"
-       port: 8300
-
-   aspects:
-     onos.topo.Configurable:
-       address: "{{QUANTUM_NODE_IP}}:50051"
-       type: "controller-quantum-switching"
-       version: "1.0.0"
-
-     onos.topo.TLSOptions:
-       plain: true
-       insecure: true
-   ```
+1. Create `inventory/devices/quantum-node-2.yaml` from the template, with its id and its address (`<ip>:50051` for gNMI). For gNOI or NETCONF, the id ends in `-gnoi` or `-netconf`, the address is a new port of `sdn-adapter`, and the target is added to `TARGETS` and to the ports of the Service in `sdn-controller/southbound-plugins/sdn-adapter/deploy.yaml`.
 
 2. Execute the registration runner:
 ```bash
@@ -239,9 +203,10 @@ python3 ./hardware-agents/switch-drivers/netconf-switching-client.py <NODE_IP> d
 ```
 
 ## Northbound Interface Tests
-These end-to-end tests verify service provisioning across the SDN controller northbound interfaces:
- - test-gnmi-northbound.sh: Validates direct gNMI/gRPC operations (Capabilities, Set, Get) against onos-config: ./tests/e2e-path-provisioning/test-gnmi-northbound.sh
- - test-restconf-northbound.py: Validates HTTP RESTCONF operations (POST, GET) against restconf-gateway: /opt/sdn-venv/bin/python3 ./tests/e2e-path-provisioning/test-restconf-northbound.py
+This test connects and disconnects the node by the six combinations of northbound (RESTCONF and gNMI) and southbound (gNMI, gNOI and NETCONF) protocols, and reads the state in the node after each change. The switch ends disconnected. Run it in the controller:
+```bash
+./tests/e2e-path-provisioning/test-northbound.py
+```
 
 ## Environment Teardown & Cleanup
 
@@ -285,8 +250,8 @@ The southbound direction connects `onos-config` to each managed device. In this 
 **server**. The connection parameters are not stored in cert files on disk — they live in the topology entity's aspects, so `onos-config` can
 read them from `onos-topo` at any time.
 
-- Protocol: gRPC, **plaintext** (no TLS) for the current BeagleBone and the in-cluster `devicesim` simulator
-- Server endpoint: whatever address is written in the `onos.topo.Configurable` aspect (e.g. `10.0.0.254:50051` for the BeagleBone, `localhost:10161` for the in-cluster simulator)
+- Protocol: gRPC, **plaintext** (no TLS) for the node and for `sdn-adapter`
+- Server endpoint: whatever address is written in the `onos.topo.Configurable` aspect (e.g. `172.21.128.254:50051` for the node by gNMI, or `sdn-adapter.micro-onos.svc.cluster.local:9341` for the node by gNOI)
 - Client credentials: **none** — these targets do not require mTLS
 - CA: **none** — plaintext, so there is nothing to verify
 
@@ -300,7 +265,7 @@ The connection is described by two aspects on the topology entity:
 
 # Example (probe the BeagleBone's own gNMI server directly)
 
-    gnmic -a 10.0.0.254:50051 \
+    gnmic -a 172.21.128.254:50051 \
       --insecure \
       capabilities
 
@@ -323,14 +288,7 @@ Here the northbound hop is mTLS, and `onos-config` re-emits the request southbou
 `onos-config` validates every write against the **model plugin** registered for the target's `type` field. If the plugin does not define a
 YANG path as writable, the `Set` will not be applied — regardless of how correct the transport is.
 
-The current deployment has two distinct targets:
-
-- **`devicesim-1`** uses the built-in `devicesim` model plugin. It exercises the µONOS control loop in memory and is useful for CI and
-  regression tests. It does **not** push config to a real device.
-
-- **`quantum-node-1`** is bound to the **custom `controller-quantum-switching` model plugin** built from the BeagleBone's YANG schema (see
-  `orchestration/yang-models/controller-quantum-switching.yang`). Writes to paths the YANG model marks as `config true` (e.g.
-  `/switching/state`) are validated against the custom schema and pushed to the BeagleBone at `10.0.0.254:50051` over plaintext gNMI.
+Each node has three targets, bound to the **custom `controller-quantum-switching` model plugin** built from `orchestration/yang-models/controller-quantum-switching.yang`. See "Southbound protocols" below.
 
 The custom model plugin is built and loaded automatically by `inventory/register-devices.sh` (Phase 1 and Phase 2). No manual steps are
 required.
@@ -350,38 +308,38 @@ If you need to change the schema, the end-to-end loop is:
 
 ### Writable paths
 
-The set of writable paths depends on which model plugin is loaded:
-
-- With **`devicesim`**, a small, fixed subset of OpenConfig paths is writable.
-- With the **`controller-quantum-switching`** plugin, every leaf marked `config true` in the custom YANG model is writable through
-  `onos-config`.
+Every leaf marked `config true` in the custom YANG model is writable through `onos-config`.
 
 For more information on building a custom model plugin, see `sdn-controller/northbound-interfaces/model-plugin`.
 
 ## Rate patterns
 
-A rate pattern is the list of configurations of the optical switch with their holding times, and the time at which the pattern starts. The controller accepts it by RESTCONF (port 8181, resource `rate-pattern-service`) or gNMI, and sends it to the node by gNMI, gNOI or NETCONF.
+A rate pattern is the list of configurations of the optical switch with their holding times, and the time at which the pattern starts. The controller accepts it by RESTCONF (port 8181, resource `rate-pattern-service`) or gNMI (port 5150), and sends it to the node by gNMI, gNOI or NETCONF.
 
-| Northbound | Southbound | Path in the controller |
+In gNMI, the leaf is `/switching/rate-pattern`, with the text `configuration:holding_us,...@start_time_ns`, and `none` stops the pattern.
+
+The leaves `/switching/state` and `/switching/rate-pattern` are always written together: a pattern goes with `enabled`, and a state goes with the pattern `none`. In this way, the configuration stored in `onos-config` is always consistent. The container `/switching/rate-pattern-status` is read only, and it has the times of reception and application in the node, the changes, their delays and the missed slots.
+
+## Southbound protocols
+
+`onos-config` is the only entry point, and it speaks gNMI to its targets. The southbound protocol is a property of the target in `onos-topo`, and not of the request:
+
+| Target | Address in onos-topo | Protocol with the node |
 |---|---|---|
-| RESTCONF | gNOI, NETCONF | gateway:8181, sdn-adapter |
-| RESTCONF | gNMI | gateway:8181, onos-config |
-| gNMI | gNOI, NETCONF | gateway:9339, sdn-adapter |
-| gNMI | gNMI | onos-config:5150 |
+| `<node>` | `<node address>:50051` | gNMI |
+| `<node>-gnoi` | `sdn-adapter:9341` | gNOI |
+| `<node>-netconf` | `sdn-adapter:9342` | NETCONF |
 
-In gNMI, the leaf is `/switching/rate-pattern`, with the text `configuration:holding_us,...@start_time_ns`, and `none` stops the pattern. On port 9339, `prefix.origin` selects the southbound protocol (`gnoi` or `netconf`). This port must be open between the terminal and the controller, and it does not use TLS.
+`sdn-adapter` is a southbound plugin that gives a gNMI server to each gNOI or NETCONF device. In RESTCONF, the header `X-Southbound-Target` (`gNMI`, `gNOI` or `NETCONF`) selects the target. Therefore, the three protocols have the same model validation, store, transactions and confirmation:
 
-The answers include the reception and reply times of the controller and the node, except with southbound gNMI, because `onos-config` answers before the node applies the change.
+- **Confirmation.** The gateway and the terminal ask for a synchronous transaction (gNMI extension 111). `onos-config` answers after the node has applied the change, or with the error of the node.
+- **Sessions.** The session with the node remains open. The port of a target listens only while its session is alive, so `onos-config` sees when the node is down.
+- **Reconnection.** When the node returns, `onos-config` sends its stored configuration again, including the rate pattern.
 
-## Extensions 101 and 102
+The three targets of a node act on the same switch. They allow comparing the protocols in the same node. For permanent operation use only one of them, because after a reboot of the node each target sends its own stored configuration, without a defined order.
 
-`onos-config` reads `onos-topo` **once at startup** and does not automatically pick up entities added later. When a target is added to
-`onos-topo` after that read, the first `Set` request for that target must carry two gNMI extensions:
+If the node is not connected, a request ends after 15 s with `DEADLINE_EXCEEDED`. `onos-config` keeps the change and applies it when the node returns.
 
-- **101** — the target's model plugin **version** (e.g. `"1.0.0"`)
-- **102** — the target's model plugin **type** (e.g. `"controller-quantum-switching"`)
+## ETSI MANO
 
-With these extensions present, `onos-config` loads the corresponding model plugin on the fly and stores the configuration internally,
-applying it to the device when it becomes reachable. `gnmic` does not expose `--ext` on its command line, so the helper script
-`inventory/gnmi_set_with_ext.py` is used to construct the `SetRequest` with both extensions embedded. See `inventory/register-devices.sh` for
-the full invocation.
+The bootstrap deploys OSM (release 14, with Juju) and µONOS in the same K3s cluster. There are no OSM packages (VNFD and NSD) yet: the bootstrap deploys µONOS, the gateway and `sdn-adapter` directly, and not through OSM.

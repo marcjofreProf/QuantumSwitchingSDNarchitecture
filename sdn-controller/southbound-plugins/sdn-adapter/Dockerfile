@@ -10,20 +10,22 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-# Compile the custom gNOI proto into Python stubs, into /app directly
+# Compile the custom gNOI proto and the standard gNMI protos into /app
+ARG GNMI_VERSION=v0.9.1
 COPY proto/quantum_gnoi_switching.proto /app/proto/quantum_gnoi_switching.proto
-RUN python -m grpc_tools.protoc \
+RUN curl -fsSL -o /app/proto/gnmi.proto \
+        "https://raw.githubusercontent.com/openconfig/gnmi/${GNMI_VERSION}/proto/gnmi/gnmi.proto" && \
+    curl -fsSL -o /app/proto/gnmi_ext.proto \
+        "https://raw.githubusercontent.com/openconfig/gnmi/${GNMI_VERSION}/proto/gnmi_ext/gnmi_ext.proto" && \
+    sed -i 's|import "github.com/openconfig/gnmi/proto/gnmi_ext/gnmi_ext.proto";|import "gnmi_ext.proto";|' /app/proto/gnmi.proto && \
+    python -m grpc_tools.protoc \
         -I/app/proto \
         --python_out=/app \
         --grpc_python_out=/app \
-        /app/proto/quantum_gnoi_switching.proto
+        /app/proto/quantum_gnoi_switching.proto /app/proto/gnmi.proto /app/proto/gnmi_ext.proto
 
 COPY adapter.py /app/adapter.py
 
-ENV ADAPTER_PORT=8080 ADAPTER_BIND=0.0.0.0
-EXPOSE 8080
-
-HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -sf http://localhost:8080/healthz || exit 1
+EXPOSE 9341 9342
 
 CMD ["python3", "/app/adapter.py"]
